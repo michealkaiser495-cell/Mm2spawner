@@ -23,10 +23,36 @@ import random
 import re
 import sys
 import time
+import traceback
 from datetime import datetime, timezone
 
-import discord
-from discord.ext import commands
+
+def _fatal(msg):
+    """Print the problem and keep the window open (double-click on Windows closes instantly)."""
+    print("\n[!] " + msg)
+    try:
+        input("\nPress Enter to exit...")
+    except EOFError:
+        pass
+    sys.exit(1)
+
+
+if sys.version_info < (3, 10):
+    _fatal(f"Python {sys.version.split()[0]} is too old. Install Python 3.10+ from python.org.")
+
+try:
+    import discord
+    from discord.ext import commands
+except ImportError as _e:
+    _fatal(f"Library missing ({_e}). Run:\n    pip install -U discord.py-self")
+
+if getattr(discord, "__title__", "") != "discord.py-self":
+    _fatal(
+        "Wrong library: the normal 'discord.py' is installed, it can't log in with a user token.\n"
+        "Fix it with these two commands:\n"
+        "    pip uninstall -y discord.py discord\n"
+        "    pip install -U --force-reinstall discord.py-self"
+    )
 
 # ============================================================================
 # CONFIG
@@ -760,7 +786,7 @@ async def lenny(ctx):
 # ============================================================================
 if __name__ == "__main__":
     if not TOKEN or TOKEN == "PASTE_YOUR_TOKEN_HERE":
-        sys.exit("Put your token in TOKEN at the top of selfbot.py")
+        _fatal("Put your token in TOKEN at the top of selfbot.py")
     # sanity: every command has help text
     missing = [c.name for c in bot.commands if c.name not in HELP]
     if missing:
@@ -768,4 +794,10 @@ if __name__ == "__main__":
     try:
         bot.run(TOKEN)
     except discord.LoginFailure:
-        sys.exit("[!] Login failed - token is invalid/reset. Get a new one and update TOKEN.")
+        _fatal("Login failed - token is invalid or was reset (changing your password resets it).\n"
+               "Get a new token and paste it into TOKEN at the top of selfbot.py.")
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        traceback.print_exc()
+        _fatal("Crashed - copy everything above this line and send it to me.")
