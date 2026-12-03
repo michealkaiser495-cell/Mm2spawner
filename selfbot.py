@@ -113,6 +113,12 @@ EXPLORER_TX = "https://litecoinspace.org/tx/{}"
 EXPLORER_ADDR = "https://litecoinspace.org/address/{}"
 QR_API = "https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=12&data={}"
 
+# Your Chilly AI gateway (Ollama behind a cookie-authed proxy)
+AI_BASE = "https://nice-tree.nyc.boxd.sh"
+AI_DEFAULT_MODEL = "llama3.2:3b"
+AI_TIMEOUT = 120            # seconds to wait for a reply
+AI_MAX_CHARS = 8000         # per-channel conversation memory budget
+
 DEFAULT_AFK_MESSAGE = "I'll get back to you soon."
 
 # Emoji + display name used when sending a payment method (.cashapp, .ltc, ...)
@@ -159,6 +165,8 @@ DEFAULT_DATA = {
     "afk_since": 0,
     "afk_message": DEFAULT_AFK_MESSAGE,
     "notes": [],
+    "ai_model": "llama3.2:3b",  # which model .ai uses
+    "ai_system": "",            # optional system prompt for the AI
 }
 
 
@@ -204,6 +212,9 @@ SNIPES = {}                 # channel_id -> last deleted message info
 EDIT_SNIPES = {}            # channel_id -> last edited message info
 REMINDERS = set()           # running reminder tasks
 WATCHES = {}                # channel_id -> (task, address)
+AI_HISTORY = {}             # channel_id -> [{role, content}, ...] short conversation memory
+AI_LOCK = asyncio.Lock()    # one AI request at a time (the gateway runs one model)
+_ai_authed = False          # whether we've fetched the login cookie yet
 
 # ============================================================================
 # HELP TEXT - one place, used by .help and by error messages
@@ -226,6 +237,11 @@ HELP = {
     "unwatch":       ("🪙 Crypto", "unwatch", "Stop watching in this channel"),
     "price":         ("🪙 Crypto", "price [coins...]", "Live price + 24h change. Ex: `.price`, `.price btc eth`"),
     "convert":       ("🪙 Crypto", "convert <amount> <from> <to>", "Ex: `.convert 20 usd ltc`, `.convert 0.5 ltc usd`"),
+    # AI
+    "ai":            ("🤖 AI", "ai <message>", "Ask your Chilly AI. Remembers the chat in this channel"),
+    "aimodel":       ("🤖 AI", "aimodel [name]", "List AI models, or switch (e.g. `.aimodel qwen2.5:7b`)"),
+    "aireset":       ("🤖 AI", "aireset", "Clear the AI's memory in this channel"),
+    "setaiprompt":   ("🤖 AI", "setaiprompt <text|off>", "Give the AI a persona/instructions (`off` clears it)"),
     # AFK
     "setafkmessage": ("💤 AFK", "setafkmessage <message>", "Set your AFK message"),
     "afk":           ("💤 AFK", "afk [message]", "Go AFK: auto-replies to DMs and pings"),
@@ -250,7 +266,7 @@ HELP = {
     "notes":         ("🛠️ Utility", "notes", "Show your notes"),
     "delnote":       ("🛠️ Utility", "delnote <number>", "Delete a note"),
 }
-CATEGORY_ORDER = ["💳 Payments", "🪙 Crypto", "💤 AFK", "🛠️ Utility"]
+CATEGORY_ORDER = ["💳 Payments", "🪙 Crypto", "🤖 AI", "💤 AFK", "🛠️ Utility"]
 
 
 # ============================================================================
@@ -605,6 +621,74 @@ def resolve_ltc_address(arg):
     if saved:
         return saved, None
     return None, f"❌ No LTC saved. Use `{PREFIX}setltc <address>` or give an address."
+
+
+# ============================================================================
+# CHILLY AI (Ollama gateway, cookie-authed)
+# ============================================================================
+async def _ai_auth(force=False):
+    """Fetch the login cookie once; the shared session keeps it in its cookie jar."""
+    global _ai_authed
+    if _ai_authed and not force:
+        return
+    session = await http()
+    async with session.get(AI_BASE + "/", timeout=aiohttp.ClientTimeout(total=20)) as r:
+        await r.read()
+    _ai_authed = True
+
+
+async def ai_models():
+    await _ai_auth()
+    session = await http()
+    for attempt in (1, 2):
+        async with session.get(AI_BASE + "/api/tags", timeout=aiohttp.ClientTimeout(total=20)) as r:
+            if r.status == 401 and attempt == 1:
+                await _ai_auth(force=True)
+                continue
+            if r.status == 401:
+                raise ApiError("AI gateway rejected the login cookie — open the Chilly AI link in a browser once.")
+            if r.status != 200:
+                raise ApiError(f"HTTP {r.status}")
+            data = await r.json(content_type=None)
+        return [m["name"] for m in data.get("models", []) if m.get("name")]
+    return []
+
+
+async def ai_chat(model, messages):
+    """Non-streaming chat. Returns the assistant's reply text."""
+    await _ai_auth()
+    session = await http()
+    body = {"model": model, "stream": False, "messages": messages, "options": {"num_ctx": 4096}}
+    try:
+        for attempt in (1, 2):
+            async with session.post(AI_BASE + "/api/chat", json=body,
+                                    timeout=aiohttp.ClientTimeout(total=AI_TIMEOUT)) as r:
+                text = await r.text()
+                if r.status == 401 and attempt == 1:
+                    await _ai_auth(force=True)
+                    continue
+                if r.status == 404:
+                    raise ApiError(f"model `{model}` isn't available — try `{PREFIX}aimodel` to list them.")
+                if r.status != 200:
+                    raise ApiError(f"HTTP {r.status}: {text[:160]}")
+                break
+    except asyncio.TimeoutError:
+        raise ApiError(f"the AI took longer than {AI_TIMEOUT}s — try a shorter prompt or the fast model.")
+    except aiohttp.ClientError as e:
+        raise ApiError(f"connection error ({type(e).__name__})")
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise ApiError("got a non-JSON response from the AI gateway.")
+    if data.get("error"):
+        raise ApiError(str(data["error"])[:200])
+    return ((data.get("message") or {}).get("content") or "").strip()
+
+
+def ai_trim(hist):
+    total = sum(len(m["content"]) for m in hist)
+    while total > AI_MAX_CHARS and len(hist) > 2:
+        total -= len(hist.pop(0)["content"])
 
 
 # ---------------------------------------------------------------------------
@@ -1017,6 +1101,81 @@ async def convert(ctx, amount: str, frm: str, to: str):
         return f"{v:,.8f}".rstrip("0").rstrip(".") + f" {sym.upper()}"
     await out(ctx.channel, f"💱 **{fmt(value, frm)}** = **{fmt(result, to)}**\n"
                            f"-# 1 {frm.upper()} = {fmt(usd_value(frm) / usd_value(to), to)} · live rates")
+
+
+# ============================================================================
+# AI COMMANDS
+# ============================================================================
+@bot.command(name="ai", aliases=["ask", "gpt"])
+@commands.cooldown(1, 3, commands.BucketType.default)
+async def ai(ctx, *, prompt: str):
+    model = DATA.get("ai_model") or AI_DEFAULT_MODEL
+    hist = AI_HISTORY.setdefault(ctx.channel.id, [])
+    messages = []
+    if DATA.get("ai_system"):
+        messages.append({"role": "system", "content": DATA["ai_system"]})
+    messages += hist + [{"role": "user", "content": prompt}]
+
+    thinking = await out(ctx.channel, f"🤖 *{model} is thinking…*")
+    async with AI_LOCK:                       # the gateway runs one model at a time
+        try:
+            reply = await ai_chat(model, messages)
+        except ApiError as e:
+            return await thinking.edit(content=f"❌ AI error: {e}", delete_after=15)
+    if not reply:
+        return await thinking.edit(content="❌ The AI returned an empty reply.", delete_after=10)
+
+    hist.append({"role": "user", "content": prompt})
+    hist.append({"role": "assistant", "content": reply})
+    ai_trim(hist)
+
+    if len(reply) <= 1990:
+        await thinking.edit(content=reply)
+    else:                                     # too long for one message
+        await thinking.delete()
+        await out_long(ctx.channel, reply)
+
+
+@bot.command(name="aimodel", aliases=["aimodels"])
+async def aimodel(ctx, name: str = None):
+    try:
+        models = await ai_models()
+    except ApiError as e:
+        return await temp(ctx, f"❌ Couldn't reach the AI gateway: {e}", 15)
+    if not models:
+        return await temp(ctx, "❌ The AI gateway has no models pulled.")
+    current = DATA.get("ai_model") or AI_DEFAULT_MODEL
+    if not name:
+        lines = ["### 🤖 AI models"]
+        for m in models:
+            tag = " ⚡ fast" if m == "llama3.2:3b" else (" 🧠 smart" if m == "qwen2.5:7b" else "")
+            lines.append(f"{'✅' if m == current else '•'} `{m}`{tag}")
+        lines.append(f"-# `{PREFIX}aimodel <name>` to switch · now using `{current}`")
+        return await temp(ctx, "\n".join(lines), 25)
+    name = name.lower()
+    match = next((m for m in models if m.lower() == name or m.split(":")[0].lower() == name or name in m.lower()), None)
+    if not match:
+        return await temp(ctx, f"❌ No model `{name}`. Available: {', '.join(f'`{m}`' for m in models)}")
+    DATA["ai_model"] = match
+    save_data()
+    await temp(ctx, f"✅ AI model set to `{match}`.")
+
+
+@bot.command(name="aireset", aliases=["aiclear"])
+async def aireset(ctx):
+    had = AI_HISTORY.pop(ctx.channel.id, None)
+    await temp(ctx, "🧹 Cleared the AI's memory for this channel." if had else "Nothing to clear here.")
+
+
+@bot.command(name="setaiprompt", aliases=["aiprompt"])
+async def setaiprompt(ctx, *, text: str):
+    if text.strip().lower() in ("off", "none", "clear", "reset"):
+        DATA["ai_system"] = ""
+        save_data()
+        return await temp(ctx, "✅ AI persona cleared.")
+    DATA["ai_system"] = text.strip()
+    save_data()
+    await temp(ctx, f"✅ AI persona set:\n> {text.strip()[:300]}")
 
 
 # ============================================================================
