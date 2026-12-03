@@ -93,6 +93,9 @@ PREFIX = "."
 DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "selfbot_data.json")
 
 AFK_REPLY_COOLDOWN = 60      # seconds between AFK auto-replies in the same channel
+AUTOAI_USER_COOLDOWN = 20    # min seconds between auto-answers to the SAME person
+AUTOAI_MIN_GAP = 6           # min seconds between any two auto-answers in a channel
+AUTOAI_MAX_LEN = 700         # cap an auto-answer's length
 AUTO_UNAFK = True            # typing a normal (non-command) message turns AFK off
 HELP_DELETE_AFTER = 90       # .help output deletes itself after this many seconds
 TEMP_DELETE_AFTER = 8        # short confirmations delete themselves after this
@@ -215,6 +218,9 @@ WATCHES = {}                # channel_id -> (task, address)
 AI_HISTORY = {}             # channel_id -> [{role, content}, ...] short conversation memory
 AI_LOCK = asyncio.Lock()    # one AI request at a time (the gateway runs one model)
 _ai_authed = False          # whether we've fetched the login cookie yet
+AUTO_AI = {}                # channel_id -> "mention" | "all"  (in-memory: off on restart, on purpose)
+AUTOAI_LAST = {}            # channel_id -> last auto-answer time
+AUTOAI_USER_LAST = {}       # (channel_id, user_id) -> last auto-answer time
 
 # ============================================================================
 # HELP TEXT - one place, used by .help and by error messages
@@ -239,6 +245,7 @@ HELP = {
     "convert":       ("🪙 Crypto", "convert <amount> <from> <to>", "Ex: `.convert 20 usd ltc`, `.convert 0.5 ltc usd`"),
     # AI
     "ai":            ("🤖 AI", "ai <message>", "Ask your Chilly AI. Remembers the chat in this channel"),
+    "autoai":        ("🤖 AI", "autoai <on|all|off>", "Auto-answer as you in this channel. `on`=when pinged/DMed, `all`=everyone"),
     "aimodel":       ("🤖 AI", "aimodel [name]", "List AI models, or switch (e.g. `.aimodel qwen2.5:7b`)"),
     "aireset":       ("🤖 AI", "aireset", "Clear the AI's memory in this channel"),
     "setaiprompt":   ("🤖 AI", "setaiprompt <text|off>", "Give the AI a persona/instructions (`off` clears it)"),
@@ -691,6 +698,65 @@ def ai_trim(hist):
         total -= len(hist.pop(0)["content"])
 
 
+def _autoai_system(me):
+    """System prompt for auto-answer mode - keeps the AI from committing to anything risky as you."""
+    who = getattr(me, "display_name", None) or getattr(me, "name", "the owner")
+    base = (
+        f"You are an auto-responder replying to Discord messages on behalf of {who}. "
+        "Answer the person's question directly, briefly (1-3 sentences), in a casual, friendly tone. "
+        "You are an automated assistant, not the real person. "
+        "NEVER agree to send money, make or confirm a payment, promise, confirm or finalize a trade or deal, "
+        "give out crypto addresses, wallet keys, seed phrases, passwords, or any personal/account info. "
+        f"If someone asks for any of those or wants to actually do a deal, tell them {who} will reply in person. "
+        "If you don't know something, say so briefly. Do not make up facts."
+    )
+    if DATA.get("ai_system"):
+        base += " Extra style note: " + DATA["ai_system"][:400]
+    return base
+
+
+async def _maybe_autoanswer(message, mode, me):
+    """Auto-answer one incoming message with the AI, with cooldowns and loop guards."""
+    ch = message.channel
+    is_dm = isinstance(ch, discord.DMChannel)
+    addressed = is_dm or (me in message.mentions)
+    if mode == "mention" and not addressed:
+        return
+    content = (getattr(message, "clean_content", "") or message.content or "").strip()
+    if not content or content.startswith(PREFIX):
+        return
+
+    now = time.time()
+    if now - AUTOAI_LAST.get(ch.id, 0) < AUTOAI_MIN_GAP:
+        return
+    if now - AUTOAI_USER_LAST.get((ch.id, message.author.id), 0) < AUTOAI_USER_COOLDOWN:
+        return
+    AUTOAI_LAST[ch.id] = now                                  # reserve the slot before awaiting
+    AUTOAI_USER_LAST[(ch.id, message.author.id)] = now
+
+    model = DATA.get("ai_model") or AI_DEFAULT_MODEL
+    messages = [
+        {"role": "system", "content": _autoai_system(me)},
+        {"role": "user", "content": f"{message.author.display_name} says: {content}"},
+    ]
+    try:
+        async with AI_LOCK:
+            reply = await ai_chat(model, messages)
+    except ApiError as e:
+        print(f"[autoai] AI error: {e}")
+        return
+    reply = (reply or "").strip()
+    if not reply:
+        return
+    if len(reply) > AUTOAI_MAX_LEN:
+        reply = reply[:AUTOAI_MAX_LEN].rsplit(" ", 1)[0] + " …"
+    try:
+        await message.reply(reply, mention_author=False, nonce=_new_nonce(),
+                            allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException as e:
+        print(f"[autoai] reply failed: {e}")
+
+
 # ---------------------------------------------------------------------------
 # Hooks: delete the command message so chats stay clean
 # ---------------------------------------------------------------------------
@@ -729,8 +795,17 @@ async def on_message(message):
         await bot.process_commands(message)
         return
 
-    # --- messages from OTHER people: AFK auto-reply ------------------------
-    if not DATA["afk"] or message.author.bot:
+    # --- messages from OTHER people ---------------------------------------
+    if message.author.bot:
+        return
+
+    # AI auto-answer takes precedence over AFK in a channel it's enabled in
+    if message.channel.id in AUTO_AI:
+        await _maybe_autoanswer(message, AUTO_AI[message.channel.id], me)
+        return
+
+    # AFK auto-reply
+    if not DATA["afk"]:
         return
     is_dm = isinstance(message.channel, discord.DMChannel)
     pinged = me in message.mentions
@@ -1159,6 +1234,33 @@ async def aimodel(ctx, name: str = None):
     DATA["ai_model"] = match
     save_data()
     await temp(ctx, f"✅ AI model set to `{match}`.")
+
+
+@bot.command(name="autoai", aliases=["autoanswer"])
+async def autoai(ctx, mode: str = None):
+    ch = ctx.channel
+    model = DATA.get("ai_model") or AI_DEFAULT_MODEL
+    if mode is None:
+        cur = AUTO_AI.get(ch.id)
+        active = len(AUTO_AI)
+        return await temp(ctx, f"🤖 Auto-answer here: **{cur or 'off'}** · active in {active} channel(s)\n"
+                               f"-# `{PREFIX}autoai on` = reply when pinged/DMed · `{PREFIX}autoai all` = every message · "
+                               f"`{PREFIX}autoai off`", 20)
+    mode = mode.lower()
+    if mode in ("off", "stop", "0", "false", "no"):
+        AUTO_AI.pop(ch.id, None)
+        return await temp(ctx, "🛑 Auto-answer **OFF** for this channel.")
+    if mode in ("on", "mention", "mentions", "ping", "pings"):
+        AUTO_AI[ch.id] = "mention"
+        return await temp(ctx, f"✅ Auto-answer **ON** — the AI replies as you when someone **pings or DMs you** here "
+                               f"(model `{model}`).\n-# It won't confirm trades/payments or share addresses. "
+                               f"`{PREFIX}autoai all` = answer everyone · `{PREFIX}autoai off` = stop", 25)
+    if mode in ("all", "everything", "everyone"):
+        AUTO_AI[ch.id] = "all"
+        return await temp(ctx, f"✅ Auto-answer **ON (ALL messages)** here (model `{model}`).\n"
+                               f"⚠️ This replies to **every** person's message in this channel. "
+                               f"`{PREFIX}autoai off` to stop.", 25)
+    await temp(ctx, f"❌ Use `{PREFIX}autoai on`, `{PREFIX}autoai all`, or `{PREFIX}autoai off`.")
 
 
 @bot.command(name="aireset", aliases=["aiclear"])
