@@ -1602,9 +1602,52 @@ async def delnote(ctx, number: int):
 # ============================================================================
 # RUN
 # ============================================================================
+_LOCK_HANDLE = None   # kept open for the whole process so the OS holds the lock
+
+
+def acquire_single_instance_lock():
+    """Stop a SECOND copy of the bot from running (that makes every command fire twice).
+    The lock is released automatically by the OS when this process exits, even on a crash,
+    so a leftover lock file never blocks a fresh start."""
+    global _LOCK_HANDLE
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "selfbot.lock")
+    try:
+        f = open(path, "a+")
+    except OSError:
+        return True   # can't make a lock file; don't block startup
+    try:
+        f.seek(0)
+        f.truncate()
+        f.write(str(os.getpid()))
+        f.flush()
+    except OSError:
+        pass
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return False   # another copy already holds the lock
+    except Exception:
+        f.close()
+        return True    # locking not supported here; don't block
+    _LOCK_HANDLE = f
+    return True
+
+
 if __name__ == "__main__":
     if not TOKEN or TOKEN == "PASTE_YOUR_TOKEN_HERE":
         _fatal("Put your token in TOKEN at the top of selfbot.py")
+    if not acquire_single_instance_lock():
+        _fatal("Another copy of the selfbot is already running on this computer.\n"
+               "That is what makes every command fire twice. Close the other one first:\n"
+               "  • close every other black terminal window running this bot, then start ONE copy\n"
+               "  • if it is set to run on startup or as a task, don't also start it by hand")
     missing = [c.name for c in bot.commands if c.name not in HELP]
     if missing:
         print(f"[!] commands without help text: {missing}")
