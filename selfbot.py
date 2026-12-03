@@ -18,6 +18,7 @@ account banned. Never share this file - it contains your token.
 
 import ast
 import asyncio
+import collections
 import json
 import math
 import operator
@@ -188,6 +189,15 @@ DATA = load_data()
 # runtime-only state
 START_TIME = time.time()
 BOT_NONCES = set()          # nonces of messages the bot itself sent (so AUTO_UNAFK ignores them)
+_PROCESSED = collections.deque(maxlen=400)   # recent message ids, so each is handled at most once
+
+
+def _already_processed(message_id):
+    """True if this message id was already handled (gateway can replay on reconnect/resume)."""
+    if message_id in _PROCESSED:
+        return True
+    _PROCESSED.append(message_id)
+    return False
 AFK_LAST_REPLY = {}         # channel_id -> last auto-reply time
 AFK_PINGS = []              # who pinged/DMed you while AFK
 SNIPES = {}                 # channel_id -> last deleted message info
@@ -622,6 +632,8 @@ async def on_ready():
 async def on_message(message):
     me = bot.user
     if me is None:
+        return
+    if _already_processed(message.id):   # ignore a replayed/duplicate dispatch
         return
 
     # --- messages YOU sent -------------------------------------------------
