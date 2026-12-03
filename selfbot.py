@@ -40,19 +40,43 @@ def _fatal(msg):
 if sys.version_info < (3, 10):
     _fatal(f"Python {sys.version.split()[0]} is too old. Install Python 3.10+ from python.org.")
 
-try:
-    import discord
-    from discord.ext import commands
-except ImportError as _e:
-    _fatal(f"Library missing ({_e}). Run:\n    pip install -U discord.py-self")
+def _library_ok():
+    try:
+        import discord  # noqa: F401
+        from discord.ext import commands  # noqa: F401
+    except Exception:
+        return False
+    return getattr(discord, "__title__", "") == "discord.py-self"
 
-if getattr(discord, "__title__", "") != "discord.py-self":
-    _fatal(
-        "Wrong library: the normal 'discord.py' is installed, it can't log in with a user token.\n"
-        "Fix it with these two commands:\n"
-        "    pip uninstall -y discord.py discord\n"
-        "    pip install -U --force-reinstall discord.py-self"
-    )
+
+def _auto_fix_library():
+    """Swap normal discord.py (or nothing) for discord.py-self using THIS Python, then restart."""
+    import subprocess
+    py = sys.executable
+    manual = (f'Fix it manually with:\n'
+              f'    "{py}" -m pip uninstall -y discord.py discord py-cord\n'
+              f'    "{py}" -m pip install -U --force-reinstall discord.py-self')
+    if os.environ.get("SELFBOT_AUTOFIXED") == "1":
+        _fatal("Auto-fix ran but discord.py-self still isn't working.\n" + manual)
+
+    print("[*] Wrong/missing Discord library - fixing it automatically (takes a minute)...")
+    print("    (the normal 'discord.py' can't log in with a user token, 'discord.py-self' can)\n")
+    # both packages install into the same 'discord' folder, so remove the normal one first
+    subprocess.call([py, "-m", "pip", "uninstall", "-y", "discord.py", "discord", "py-cord"])
+    rc = subprocess.call([py, "-m", "pip", "install", "-U", "--force-reinstall", "discord.py-self"])
+    if rc != 0:
+        _fatal("pip install failed (see the errors above).\n" + manual)
+
+    print("\n[*] Library fixed - restarting the selfbot...\n")
+    env = dict(os.environ, SELFBOT_AUTOFIXED="1")
+    sys.exit(subprocess.call([py, os.path.abspath(__file__)] + sys.argv[1:], env=env))
+
+
+if not _library_ok():
+    _auto_fix_library()
+
+import discord  # noqa: E402
+from discord.ext import commands  # noqa: E402
 
 # ============================================================================
 # CONFIG
