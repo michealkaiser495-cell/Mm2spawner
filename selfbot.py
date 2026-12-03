@@ -2,12 +2,15 @@
 """
 mc1h selfbot - single file.
 
-Install:   pip install -U discord.py-self
-Run:       python selfbot.py
+Run:   python selfbot.py
+       (first run installs discord.py-self automatically if needed)
 
 Prefix is "." - type .help in any chat to see every command.
 Only YOUR messages trigger commands. Data is saved to selfbot_data.json
 next to this file.
+
+LTC data:   litecoinspace.org (primary), api.blockcypher.com (fallback)
+Prices:     api.coingecko.com
 
 WARNING: automating a user account is against Discord ToS and can get the
 account banned. Never share this file - it contains your token.
@@ -24,7 +27,8 @@ import re
 import sys
 import time
 import traceback
-from datetime import datetime, timezone
+import urllib.parse
+from datetime import datetime
 
 
 def _fatal(msg):
@@ -39,6 +43,7 @@ def _fatal(msg):
 
 if sys.version_info < (3, 10):
     _fatal(f"Python {sys.version.split()[0]} is too old. Install Python 3.10+ from python.org.")
+
 
 def _library_ok():
     try:
@@ -75,6 +80,7 @@ def _auto_fix_library():
 if not _library_ok():
     _auto_fix_library()
 
+import aiohttp  # noqa: E402  (installed with discord.py-self)
 import discord  # noqa: E402
 from discord.ext import commands  # noqa: E402
 
@@ -87,14 +93,28 @@ DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "selfbot_da
 
 AFK_REPLY_COOLDOWN = 60      # seconds between AFK auto-replies in the same channel
 AUTO_UNAFK = True            # typing a normal (non-command) message turns AFK off
-HELP_DELETE_AFTER = 60       # .help output deletes itself after this many seconds
+HELP_DELETE_AFTER = 90       # .help output deletes itself after this many seconds
 TEMP_DELETE_AFTER = 8        # short confirmations delete themselves after this
 PURGE_MAX = 100              # max messages .purge can delete at once
 MSG_LIMIT = 1900             # Discord limit is 2000, keep some margin
 
+TX_SHOW = 3                  # how many transactions .transactions shows
+WATCH_INTERVAL = 20          # seconds between blockchain checks in .watch
+WATCH_DEFAULT_MIN = 30       # .watch default duration (minutes)
+WATCH_MAX_MIN = 180          # .watch max duration (minutes)
+PRICE_CACHE_SECONDS = 60     # cache CoinGecko prices this long
+
+ESPLORA = "https://litecoinspace.org/api"
+BLOCKCYPHER = "https://api.blockcypher.com/v1/ltc/main"
+COINGECKO = "https://api.coingecko.com/api/v3"
+COINBASE_RATES = "https://api.coinbase.com/v2/exchange-rates?currency=USD"
+EXPLORER_TX = "https://litecoinspace.org/tx/{}"
+EXPLORER_ADDR = "https://litecoinspace.org/address/{}"
+QR_API = "https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=12&data={}"
+
 DEFAULT_AFK_MESSAGE = "I'll get back to you soon."
 
-# Emoji used when sending a payment method (.cashapp, .paypal, ...)
+# Emoji + display name used when sending a payment method (.cashapp, .ltc, ...)
 PAYMENT_STYLES = {
     "cashapp":   ("💚", "💸", "Cash App"),
     "ca":        ("💚", "💸", "Cash App"),
@@ -117,6 +137,17 @@ PAYMENT_STYLES = {
     "robux":     ("🟩", "🎮", "Robux"),
 }
 DEFAULT_PAYMENT_STYLE = ("💰", "✨", None)
+QR_URI_SCHEMES = {"ltc": "litecoin", "litecoin": "litecoin", "btc": "bitcoin", "bitcoin": "bitcoin",
+                  "eth": "ethereum", "ethereum": "ethereum", "sol": "solana", "solana": "solana"}
+
+# CoinGecko ids for .price / .convert
+COIN_IDS = {
+    "ltc": "litecoin", "btc": "bitcoin", "eth": "ethereum", "sol": "solana", "usdt": "tether",
+    "usdc": "usd-coin", "doge": "dogecoin", "xmr": "monero", "trx": "tron", "bnb": "binancecoin",
+    "xrp": "ripple", "ada": "cardano", "ton": "the-open-network", "matic": "polygon-ecosystem-token",
+}
+COIN_NAMES = {v: k.upper() for k, v in COIN_IDS.items()}
+FIATS = {"usd": "$", "eur": "€", "gbp": "£", "cad": "C$", "aud": "A$"}
 
 # ============================================================================
 # DATA (saved to disk)
@@ -162,6 +193,7 @@ AFK_PINGS = []              # who pinged/DMed you while AFK
 SNIPES = {}                 # channel_id -> last deleted message info
 EDIT_SNIPES = {}            # channel_id -> last edited message info
 REMINDERS = set()           # running reminder tasks
+WATCHES = {}                # channel_id -> (task, address)
 
 # ============================================================================
 # HELP TEXT - one place, used by .help and by error messages
@@ -169,50 +201,62 @@ REMINDERS = set()           # running reminder tasks
 # ============================================================================
 HELP = {
     # Payments
-    "setpayment":    ("💳 Payments", "setpayment <method> <address>", "Save a payment method. Ex: `.setpayment cashapp $eeuru`"),
-    "<method>":      ("💳 Payments", "<method>", "Send a saved payment with emoji. Ex: `.cashapp` (deletes your command)"),
-    "payments":      ("💳 Payments", "payments", "List all saved payment methods"),
-    "delpayment":    ("💳 Payments", "delpayment <method>", "Delete a saved payment method"),
-    "allpay":        ("💳 Payments", "allpay", "Send ALL your payment methods in one message"),
+    "setpayment":    ("💳 Payments", "setpayment <method> <address>", "Save a payment. Ex: `.setpayment cashapp $eeuru`"),
+    "<method>":      ("💳 Payments", "<method>", "Send a saved payment with emoji. Ex: `.cashapp`, `.ltc`"),
+    "setltc":        ("💳 Payments", "setltc <address>", "Save your LTC address (checked first). Also makes `.ltc` work"),
+    "payments":      ("💳 Payments", "payments", "List your saved payments"),
+    "delpayment":    ("💳 Payments", "delpayment <method>", "Delete a saved payment"),
+    "allpay":        ("💳 Payments", "allpay", "Send all your payments in one message"),
+    "qr":            ("💳 Payments", "qr [method]", "Send a scannable QR code for a payment (default: ltc)"),
+    # Crypto
+    "transactions":  ("🪙 Crypto", "transactions [address]", f"Last {TX_SHOW} LTC transactions (your LTC if empty), live from the blockchain"),
+    "balance":       ("🪙 Crypto", "balance [address]", "LTC balance + USD value (your LTC if empty)"),
+    "tx":            ("🪙 Crypto", "tx <txid>", "Check one transaction: confirmations, amount, fee"),
+    "watch":         ("🪙 Crypto", "watch [address] [minutes]", f"Alerts here when LTC arrives + when it confirms (default {WATCH_DEFAULT_MIN}m)"),
+    "unwatch":       ("🪙 Crypto", "unwatch", "Stop watching in this channel"),
+    "price":         ("🪙 Crypto", "price [coins...]", "Live price + 24h change. Ex: `.price`, `.price btc eth`"),
+    "convert":       ("🪙 Crypto", "convert <amount> <from> <to>", "Ex: `.convert 20 usd ltc`, `.convert 0.5 ltc usd`"),
     # AFK
-    "setafkmessage": ("💤 AFK", "setafkmessage <message>", "Set your AFK message. Replies look like: `Hey, I'm AFK right now - <message>`"),
-    "afk":           ("💤 AFK", "afk [message]", "Go AFK. Auto-replies to DMs and pings. Optional message overrides the saved one"),
-    "unafk":         ("💤 AFK", "unafk", "Stop being AFK and see who pinged you"),
+    "setafkmessage": ("💤 AFK", "setafkmessage <message>", "Set your AFK message"),
+    "afk":           ("💤 AFK", "afk [message]", "Go AFK: auto-replies to DMs and pings"),
+    "unafk":         ("💤 AFK", "unafk", "Come back and see who pinged you"),
     # Utility
-    "help":          ("🛠️ Utility", "help [command]", "Show all commands, or details for one"),
-    "ping":          ("🛠️ Utility", "ping", "Show gateway latency"),
+    "help":          ("🛠️ Utility", "help [command]", "This list, or details for one command"),
+    "ping":          ("🛠️ Utility", "ping", "Latency"),
     "uptime":        ("🛠️ Utility", "uptime", "How long the selfbot has been running"),
-    "purge":         ("🛠️ Utility", "purge <amount>", f"Delete your last <amount> messages in this channel (max {PURGE_MAX})"),
-    "snipe":         ("🛠️ Utility", "snipe", "Show the last deleted message in this channel"),
-    "editsnipe":     ("🛠️ Utility", "editsnipe", "Show the last edited message (before/after) in this channel"),
-    "userinfo":      ("🛠️ Utility", "userinfo [@user]", "Info about a user (ID, creation date, join date)"),
-    "serverinfo":    ("🛠️ Utility", "serverinfo", "Info about the current server"),
-    "avatar":        ("🛠️ Utility", "avatar [@user]", "Get someone's avatar link"),
-    "status":        ("🛠️ Utility", "status <online|idle|dnd|invisible>", "Change your online status"),
-    "customstatus":  ("🛠️ Utility", "customstatus <text>", "Set your custom status text"),
+    "purge":         ("🛠️ Utility", "purge <amount>", f"Delete your last messages here (max {PURGE_MAX})"),
+    "snipe":         ("🛠️ Utility", "snipe", "Last deleted message in this channel"),
+    "editsnipe":     ("🛠️ Utility", "editsnipe", "Last edited message (before/after)"),
+    "userinfo":      ("🛠️ Utility", "userinfo [@user]", "Account age, ID, join date - spot scam alts"),
+    "avatar":        ("🛠️ Utility", "avatar [@user]", "Get someone's avatar"),
+    "serverinfo":    ("🛠️ Utility", "serverinfo", "Info about this server"),
+    "status":        ("🛠️ Utility", "status <online|idle|dnd|invisible>", "Change your status"),
+    "customstatus":  ("🛠️ Utility", "customstatus <text>", "Set your custom status"),
     "clearstatus":   ("🛠️ Utility", "clearstatus", "Remove your custom status"),
-    "calc":          ("🛠️ Utility", "calc <expression>", "Calculator. Ex: `.calc (25*4)/3 + 2**3`"),
-    "remind":        ("🛠️ Utility", "remind <time> <text>", "Reminder in this channel. Time like 30s, 10m, 2h, 1d. Ex: `.remind 10m check trade`"),
-    "timestamp":     ("🛠️ Utility", "timestamp [time]", "Make a Discord timestamp. Ex: `.timestamp 2h` -> shows live countdown"),
+    "calc":          ("🛠️ Utility", "calc <expression>", "Calculator. Ex: `.calc 25*4/3`"),
+    "remind":        ("🛠️ Utility", "remind <time> <text>", "Reminder (30s, 10m, 2h, 1d). Ex: `.remind 10m check trade`"),
+    "timestamp":     ("🛠️ Utility", "timestamp [time]", "Live Discord timestamp. Ex: `.timestamp 2h`"),
     "note":          ("🛠️ Utility", "note <text>", "Save a private note"),
-    "notes":         ("🛠️ Utility", "notes", "Show your saved notes (auto-deletes)"),
-    "delnote":       ("🛠️ Utility", "delnote <number>", "Delete a note by its number"),
-    # Fun
-    "choose":        ("🎲 Fun", "choose <a> | <b> | <c>", "Pick one option at random"),
-    "coinflip":      ("🎲 Fun", "coinflip", "Flip a coin"),
-    "roll":          ("🎲 Fun", "roll [NdM]", "Roll dice. Ex: `.roll`, `.roll 2d20`"),
-    "8ball":         ("🎲 Fun", "8ball <question>", "Ask the magic 8 ball"),
-    "mock":          ("🎲 Fun", "mock <text>", "sEnD tExT lIkE tHiS"),
-    "reverse":       ("🎲 Fun", "reverse <text>", "txet esrever"),
-    "shrug":         ("🎲 Fun", "shrug [text]", "Send text with a shrug ¯\\\\\\_(ツ)\\_/¯"),
-    "lenny":         ("🎲 Fun", "lenny", "( ͡° ͜ʖ ͡°)"),
+    "notes":         ("🛠️ Utility", "notes", "Show your notes"),
+    "delnote":       ("🛠️ Utility", "delnote <number>", "Delete a note"),
 }
-CATEGORY_ORDER = ["💳 Payments", "💤 AFK", "🛠️ Utility", "🎲 Fun"]
+CATEGORY_ORDER = ["💳 Payments", "🪙 Crypto", "💤 AFK", "🛠️ Utility"]
+
 
 # ============================================================================
 # BOT
 # ============================================================================
-bot = commands.Bot(command_prefix=PREFIX, self_bot=True, help_command=None, case_insensitive=True)
+class SelfBot(commands.Bot):
+    async def close(self):
+        for task, _ in list(WATCHES.values()):
+            task.cancel()
+        for task in list(REMINDERS):
+            task.cancel()
+        await close_http()
+        await super().close()
+
+
+bot = SelfBot(command_prefix=PREFIX, self_bot=True, help_command=None, case_insensitive=True)
 
 
 def _new_nonce():
@@ -278,7 +322,279 @@ def parse_duration(text):
 def payment_text(method, address):
     heart, icon, pretty = PAYMENT_STYLES.get(method, DEFAULT_PAYMENT_STYLE)
     name = pretty or method.capitalize()
-    return f"{heart}{icon} **{name}** {icon}{heart}\n> ➜ `{address}`"
+    return f"### {heart} {icon} {name} {icon} {heart}\n> ➜ `{address}`"
+
+
+# ============================================================================
+# HTTP + LITECOIN + PRICES
+# ============================================================================
+class ApiError(Exception):
+    pass
+
+
+_HTTP = None
+
+
+async def http():
+    global _HTTP
+    if _HTTP is None or _HTTP.closed:
+        _HTTP = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=15),
+            headers={"User-Agent": "Mozilla/5.0 (selfbot)", "Accept": "application/json"},
+            trust_env=True,   # respect system proxy settings
+        )
+    return _HTTP
+
+
+async def close_http():
+    if _HTTP is not None and not _HTTP.closed:
+        await _HTTP.close()
+
+
+async def get_json(url, text=False):
+    session = await http()
+    try:
+        async with session.get(url) as r:
+            if r.status == 429:
+                raise ApiError("rate limited, try again in a minute")
+            if r.status in (400, 404):
+                raise ApiError("not found")
+            if r.status != 200:
+                raise ApiError(f"HTTP {r.status}")
+            return await r.text() if text else await r.json(content_type=None)
+    except asyncio.TimeoutError:
+        raise ApiError("timed out")
+    except aiohttp.ClientError as e:
+        raise ApiError(f"connection error ({type(e).__name__})")
+
+
+LTC_ADDR_RE = re.compile(r"^(?:[LM3][a-km-zA-HJ-NP-Z1-9]{25,34}|ltc1[02-9ac-hj-np-z]{8,87})$")
+TXID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def clean_ltc_address(addr):
+    """Return a normalized LTC address or None."""
+    addr = addr.strip().strip("<>`")
+    if addr.lower().startswith("litecoin:"):
+        addr = addr.split(":", 1)[1].split("?", 1)[0]
+    if addr.lower().startswith("ltc1"):
+        addr = addr.lower()
+    return addr if LTC_ADDR_RE.match(addr) else None
+
+
+def ltc_amount(litoshis, sign=False):
+    s = f"{abs(litoshis) / 1e8:.8f}".rstrip("0").rstrip(".")
+    if sign:
+        s = ("+" if litoshis >= 0 else "-") + s
+    elif litoshis < 0:
+        s = "-" + s
+    return s
+
+
+def usd(value):
+    return f"${value:,.2f}"
+
+
+def short_id(txid):
+    return f"{txid[:8]}…{txid[-6:]}"
+
+
+def conf_badge(n):
+    if n <= 0:
+        return "⏳ unconfirmed"
+    if n < 6:
+        return f"🟡 {n} conf"
+    return f"✅ {n:,} conf"
+
+
+def _iso_to_unix(s):
+    if not s:
+        return None
+    s = re.sub(r"\.\d+", "", s).replace("Z", "+00:00")
+    try:
+        return int(datetime.fromisoformat(s).timestamp())
+    except ValueError:
+        return None
+
+
+# --- litecoinspace.org (esplora API) ---------------------------------------
+async def _esplora_tip():
+    return int(await get_json(f"{ESPLORA}/blocks/tip/height", text=True))
+
+
+def _esplora_norm(tx, tip, addr=None):
+    st = tx.get("status") or {}
+    conf = (tip - st["block_height"] + 1) if st.get("confirmed") and st.get("block_height") else 0
+    recv = sum(o.get("value", 0) for o in tx.get("vout", []) if addr and o.get("scriptpubkey_address") == addr)
+    sent = sum((i.get("prevout") or {}).get("value", 0) for i in tx.get("vin", [])
+               if addr and (i.get("prevout") or {}).get("scriptpubkey_address") == addr)
+    return {
+        "txid": tx["txid"],
+        "net": recv - sent,
+        "confirmations": max(conf, 0),
+        "time": st.get("block_time"),
+        "fee": tx.get("fee"),
+        "outputs": [(o.get("scriptpubkey_address") or o.get("scriptpubkey_type", "?"), o.get("value", 0))
+                    for o in tx.get("vout", [])],
+        "total_out": sum(o.get("value", 0) for o in tx.get("vout", [])),
+    }
+
+
+async def _esplora_txs(addr, limit):
+    txs = await get_json(f"{ESPLORA}/address/{addr}/txs")
+    tip = await _esplora_tip()
+    return [_esplora_norm(t, tip, addr) for t in txs[:limit]]
+
+
+async def _esplora_balance(addr):
+    d = await get_json(f"{ESPLORA}/address/{addr}")
+    c, m = d["chain_stats"], d["mempool_stats"]
+    return {
+        "confirmed": c["funded_txo_sum"] - c["spent_txo_sum"],
+        "pending": m["funded_txo_sum"] - m["spent_txo_sum"],
+        "tx_count": c["tx_count"] + m["tx_count"],
+        "received": c["funded_txo_sum"],
+    }
+
+
+async def _esplora_tx(txid):
+    tx = await get_json(f"{ESPLORA}/tx/{txid}")
+    return _esplora_norm(tx, await _esplora_tip())
+
+
+# --- blockcypher (fallback) --------------------------------------------------
+def _bc_norm(tx, addr=None):
+    recv = sum(o.get("value", 0) for o in tx.get("outputs", []) if addr and addr in (o.get("addresses") or []))
+    sent = sum(i.get("output_value", 0) for i in tx.get("inputs", []) if addr and addr in (i.get("addresses") or []))
+    return {
+        "txid": tx["hash"],
+        "net": recv - sent,
+        "confirmations": tx.get("confirmations", 0),
+        "time": _iso_to_unix(tx.get("confirmed")) if tx.get("confirmations") else None,
+        "fee": tx.get("fees"),
+        "outputs": [((o.get("addresses") or ["?"])[0], o.get("value", 0)) for o in tx.get("outputs", [])],
+        "total_out": tx.get("total", sum(o.get("value", 0) for o in tx.get("outputs", []))),
+    }
+
+
+async def _bc_txs(addr, limit):
+    d = await get_json(f"{BLOCKCYPHER}/addrs/{addr}/full?limit={limit}&txlimit=100")
+    return [_bc_norm(t, addr) for t in d.get("txs", [])[:limit]]
+
+
+async def _bc_balance(addr):
+    d = await get_json(f"{BLOCKCYPHER}/addrs/{addr}/balance")
+    return {"confirmed": d["balance"], "pending": d.get("unconfirmed_balance", 0),
+            "tx_count": d.get("final_n_tx", d.get("n_tx", 0)), "received": d.get("total_received", 0)}
+
+
+async def _bc_tx(txid):
+    return _bc_norm(await get_json(f"{BLOCKCYPHER}/txs/{txid}?limit=50"))
+
+
+async def _with_fallback(primary, fallback, *args):
+    try:
+        return await primary(*args)
+    except (ApiError, KeyError, TypeError, ValueError) as e1:
+        try:
+            return await fallback(*args)
+        except (ApiError, KeyError, TypeError, ValueError) as e2:
+            if str(e1) == str(e2):
+                raise ApiError(str(e1))
+            raise ApiError(f"{e1} / {e2}")
+
+
+async def ltc_txs(addr, limit=TX_SHOW):
+    return await _with_fallback(_esplora_txs, _bc_txs, addr, limit)
+
+
+async def ltc_balance(addr):
+    return await _with_fallback(_esplora_balance, _bc_balance, addr)
+
+
+async def ltc_tx(txid):
+    return await _with_fallback(_esplora_tx, _bc_tx, txid)
+
+
+# --- CoinGecko prices ------------------------------------------------------------
+_PRICE_CACHE = {}   # (ids, vs) -> (time, data)
+_CG_BLOCKED_UNTIL = 0.0
+
+
+async def _coinbase_prices(ids, vs):
+    """Fallback: Coinbase exchange rates (no 24h change). Same shape as CoinGecko."""
+    try:
+        rates = (await get_json(COINBASE_RATES))["data"]["rates"]
+    except (KeyError, TypeError):
+        raise ApiError("bad price data")
+    result = {}
+    for cid in ids:
+        r = rates.get(COIN_NAMES.get(cid, cid).upper())
+        if not r or float(r) == 0:
+            continue
+        usd_price = 1 / float(r)
+        d = {}
+        for v in vs:
+            if v == "usd":
+                d["usd"] = usd_price
+            elif rates.get(v.upper()):
+                d[v] = usd_price * float(rates[v.upper()])
+        result[cid] = d
+    return result
+
+
+async def prices(ids, vs=("usd",)):
+    """{coingecko_id: {'usd': .., 'eur': .., 'usd_24h_change': ..}} - CoinGecko, Coinbase fallback."""
+    global _CG_BLOCKED_UNTIL
+    key = (tuple(sorted(set(ids))), tuple(sorted(set(vs))))
+    hit = _PRICE_CACHE.get(key)
+    if hit and time.time() - hit[0] < PRICE_CACHE_SECONDS:
+        return hit[1]
+    data = None
+    if time.time() >= _CG_BLOCKED_UNTIL:
+        url = (f"{COINGECKO}/simple/price?ids={','.join(key[0])}&vs_currencies={','.join(key[1])}"
+               f"&include_24hr_change=true")
+        try:
+            data = await get_json(url)
+        except ApiError as e:
+            if "rate limited" in str(e):
+                _CG_BLOCKED_UNTIL = time.time() + 90   # don't hammer it, use Coinbase meanwhile
+    if not isinstance(data, dict) or not data:
+        data = await _coinbase_prices(key[0], key[1])
+    _PRICE_CACHE[key] = (time.time(), data)
+    return data
+
+
+async def ltc_usd_price():
+    """LTC price in USD, or None if the price API is down (never blocks a lookup)."""
+    try:
+        return (await prices(["litecoin"]))["litecoin"]["usd"]
+    except (ApiError, KeyError):
+        return None
+
+
+def coin_id(sym):
+    sym = sym.lower()
+    return COIN_IDS.get(sym, sym)
+
+
+def with_usd(litoshis, price):
+    return f" (~{usd(abs(litoshis) / 1e8 * price)})" if price else ""
+
+
+def resolve_ltc_address(arg):
+    """Address from argument, else the saved LTC. Returns (address, error_text)."""
+    if arg:
+        a = clean_ltc_address(arg)
+        if a:
+            return a, None
+        if arg.lower().startswith("ltcmweb"):
+            return None, "❌ MWEB addresses are private - their transactions can't be looked up."
+        return None, f"❌ `{arg[:60]}` isn't a valid LTC address."
+    saved = DATA["payments"].get("ltc")
+    if saved:
+        return saved, None
+    return None, f"❌ No LTC saved. Use `{PREFIX}setltc <address>` or give an address."
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +629,7 @@ async def on_message(message):
         is_command = message.content.startswith(PREFIX)
         sent_by_bot = message.nonce is not None and str(message.nonce) in BOT_NONCES
         if AUTO_UNAFK and DATA["afk"] and not is_command and not sent_by_bot:
-            await _end_afk(message.channel, auto=True)
+            await _end_afk(message.channel)
         await bot.process_commands(message)
         return
 
@@ -365,7 +681,7 @@ async def on_message_edit(before, after):
 
 @bot.event
 async def on_command_error(ctx, error):
-    # ".cashapp", ".paypal" ... -> saved payment methods
+    # ".cashapp", ".ltc" ... -> saved payment methods
     if isinstance(error, commands.CommandNotFound):
         name = (ctx.invoked_with or "").lower()
         if name in DATA["payments"]:
@@ -377,6 +693,13 @@ async def on_command_error(ctx, error):
         return
 
     name = ctx.command.name if ctx.command else "?"
+    if isinstance(error, commands.CommandOnCooldown):
+        try:
+            await ctx.message.delete()
+        except discord.HTTPException:
+            pass
+        await temp(ctx, f"⏳ Slow down - `{PREFIX}{name}` again in {error.retry_after:.0f}s.", 4)
+        return
     if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument, commands.TooManyArguments)):
         await temp(ctx, f"❌ Usage: {usage(name)}\n-# {HELP.get(name, ('', '', ''))[2]}")
         return
@@ -384,7 +707,11 @@ async def on_command_error(ctx, error):
         await temp(ctx, "❌ That only works in a server.")
         return
     original = getattr(error, "original", error)
+    if isinstance(original, ApiError):
+        await temp(ctx, f"❌ Blockchain/price API error: {original}", 12)
+        return
     print(f"[error] .{name}: {type(original).__name__}: {original}")
+    traceback.print_exception(type(original), original, original.__traceback__)
     await temp(ctx, f"❌ `{type(original).__name__}`: {str(original)[:300]}")
 
 
@@ -394,30 +721,45 @@ async def on_command_error(ctx, error):
 @bot.command(name="setpayment")
 async def setpayment(ctx, method: str, *, address: str):
     method = method.lower().lstrip(PREFIX)
+    address = address.strip()
     if not re.fullmatch(r"[a-z0-9_]{1,32}", method):
         return await temp(ctx, "❌ Method must be letters/numbers only (ex: `cashapp`).")
     if bot.get_command(method):
         return await temp(ctx, f"❌ `{method}` is already a command name, pick another.")
+    if method in ("ltc", "litecoin"):
+        a = clean_ltc_address(address)
+        if not a:
+            return await temp(ctx, f"❌ `{address[:60]}` isn't a valid LTC address.")
+        address = a
     old = DATA["payments"].get(method)
-    DATA["payments"][method] = address.strip()
+    DATA["payments"][method] = address
     save_data()
-    verb = "Updated" if old else "Saved"
-    await temp(ctx, f"✅ {verb} **{method}** → `{address.strip()}`\nUse it with `{PREFIX}{method}`")
+    await temp(ctx, f"✅ {'Updated' if old else 'Saved'} **{method}** → `{address}`\nUse it with `{PREFIX}{method}`")
+
+
+@bot.command(name="setltc")
+async def setltc(ctx, address: str):
+    a = clean_ltc_address(address)
+    if not a:
+        if address.lower().startswith("ltcmweb"):
+            return await temp(ctx, "❌ Use a normal LTC address (L…, M…, ltc1…), MWEB can't be tracked.")
+        return await temp(ctx, f"❌ `{address[:60]}` isn't a valid LTC address (should start with L, M, 3 or ltc1).")
+    DATA["payments"]["ltc"] = a
+    save_data()
+    await temp(ctx, f"✅ LTC saved → `{a}`\n-# `{PREFIX}ltc` sends it · `{PREFIX}transactions` / `{PREFIX}balance` / `{PREFIX}watch` use it", 12)
 
 
 @bot.command(name="payments")
 async def payments(ctx):
     if not DATA["payments"]:
         return await temp(ctx, f"No payments saved. Use {usage('setpayment')}")
-    lines = ["💳 **Saved payments**"]
-    for m, a in DATA["payments"].items():
-        lines.append(f"`{PREFIX}{m}` → `{a}`")
+    lines = ["### 💳 Saved payments"] + [f"`{PREFIX}{m}` → `{a}`" for m, a in DATA["payments"].items()]
     await temp(ctx, "\n".join(lines), 20)
 
 
 @bot.command(name="delpayment")
 async def delpayment(ctx, method: str):
-    method = method.lower()
+    method = method.lower().lstrip(PREFIX)
     if DATA["payments"].pop(method, None) is None:
         return await temp(ctx, f"❌ No payment called `{method}`.")
     save_data()
@@ -428,14 +770,247 @@ async def delpayment(ctx, method: str):
 async def allpay(ctx):
     if not DATA["payments"]:
         return await temp(ctx, f"No payments saved. Use {usage('setpayment')}")
-    text = "💰 **Payment methods** 💰\n\n" + "\n\n".join(payment_text(m, a) for m, a in DATA["payments"].items())
+    text = "## 💰 Payment methods\n" + "\n".join(payment_text(m, a) for m, a in DATA["payments"].items())
     await out_long(ctx.channel, text)
+
+
+@bot.command(name="qr")
+async def qr(ctx, method: str = "ltc"):
+    method = method.lower().lstrip(PREFIX)
+    address = DATA["payments"].get(method)
+    if not address:
+        return await temp(ctx, f"❌ No saved payment `{method}`. Saved: {', '.join(DATA['payments']) or 'none'}")
+    scheme = QR_URI_SCHEMES.get(method)
+    data = f"{scheme}:{address}" if scheme else address
+    _, icon, pretty = PAYMENT_STYLES.get(method, DEFAULT_PAYMENT_STYLE)
+    await out(ctx.channel, f"### {icon} Scan to pay — {pretty or method.capitalize()}\n> `{address}`\n"
+                           f"{QR_API.format(urllib.parse.quote(data, safe=''))}")
+
+
+# ============================================================================
+# CRYPTO COMMANDS
+# ============================================================================
+@bot.command(name="transactions", aliases=["txs", "recent"])
+@commands.cooldown(1, 5, commands.BucketType.default)
+async def transactions(ctx, address: str = None):
+    addr, err = resolve_ltc_address(address)
+    if err:
+        return await temp(ctx, err)
+    msg = await out(ctx.channel, f"🔎 Checking the Litecoin blockchain for `{addr}`…")
+    try:
+        txs, bal, price = await asyncio.gather(ltc_txs(addr, TX_SHOW), ltc_balance(addr), ltc_usd_price())
+    except ApiError as e:
+        return await msg.edit(content=f"❌ Couldn't reach the blockchain: {e}", delete_after=12)
+
+    n = len(txs)
+    title = "LTC transactions" if n == 0 else (f"Last {n} LTC transactions" if n > 1 else "Last LTC transaction")
+    head = (f"## 🪙 {title}\n"
+            f"-# [{addr}](<{EXPLORER_ADDR.format(addr)}>)\n"
+            f"**Balance:** `{ltc_amount(bal['confirmed'])} LTC`{with_usd(bal['confirmed'], price)}")
+    if bal["pending"]:
+        head += f" · ⏳ pending `{ltc_amount(bal['pending'], sign=True)} LTC`"
+    if not txs:
+        return await msg.edit(content=head + "\n\n*No transactions yet.*")
+
+    lines = [head, ""]
+    for i, t in enumerate(txs, 1):
+        arrow = "🟢 Received" if t["net"] > 0 else ("🔴 Sent" if t["net"] < 0 else "⚪ Self/other")
+        when = f"<t:{t['time']}:R>" if t["time"] else "just now"
+        lines.append(f"**{i}.** {arrow} **{ltc_amount(t['net'], sign=True)} LTC**{with_usd(t['net'], price)}")
+        lines.append(f"> {conf_badge(t['confirmations'])} · {when} · [`{short_id(t['txid'])}`](<{EXPLORER_TX.format(t['txid'])}>)")
+    if price:
+        lines.append(f"-# 1 LTC = {usd(price)}")
+    await msg.edit(content="\n".join(lines)[:2000])
+
+
+@bot.command(name="balance", aliases=["bal"])
+@commands.cooldown(1, 5, commands.BucketType.default)
+async def balance(ctx, address: str = None):
+    addr, err = resolve_ltc_address(address)
+    if err:
+        return await temp(ctx, err)
+    msg = await out(ctx.channel, "🔎 Checking balance…")
+    try:
+        bal, price = await asyncio.gather(ltc_balance(addr), ltc_usd_price())
+    except ApiError as e:
+        return await msg.edit(content=f"❌ Couldn't reach the blockchain: {e}", delete_after=12)
+    text = (f"## 💰 LTC Balance\n-# [{addr}](<{EXPLORER_ADDR.format(addr)}>)\n"
+            f"### `{ltc_amount(bal['confirmed'])} LTC`{with_usd(bal['confirmed'], price)}\n")
+    if bal["pending"]:
+        text += f"⏳ Pending: `{ltc_amount(bal['pending'], sign=True)} LTC`{with_usd(bal['pending'], price)}\n"
+    text += f"-# {bal['tx_count']:,} transactions" + (f" · 1 LTC = {usd(price)}" if price else "")
+    await msg.edit(content=text)
+
+
+@bot.command(name="tx", aliases=["checktx"])
+@commands.cooldown(1, 5, commands.BucketType.default)
+async def tx(ctx, txid: str):
+    txid = txid.strip().strip("<>").rsplit("/", 1)[-1]   # accept explorer links too
+    if not TXID_RE.match(txid):
+        return await temp(ctx, "❌ That's not a transaction ID (64 hex characters, or an explorer link).")
+    msg = await out(ctx.channel, "🔎 Looking up transaction…")
+    try:
+        t, price = await asyncio.gather(ltc_tx(txid.lower()), ltc_usd_price())
+    except ApiError as e:
+        return await msg.edit(content=f"❌ Couldn't find that LTC transaction: {e}", delete_after=12)
+    when = f"<t:{t['time']}:f> (<t:{t['time']}:R>)" if t["time"] else "in mempool (not mined yet)"
+    lines = [
+        f"## 🔗 LTC Transaction",
+        f"-# [{txid}](<{EXPLORER_TX.format(txid)}>)",
+        f"**Status:** {conf_badge(t['confirmations'])}",
+        f"**Time:** {when}",
+        f"**Total sent:** `{ltc_amount(t['total_out'])} LTC`{with_usd(t['total_out'], price)}",
+    ]
+    if t["fee"] is not None:
+        lines.append(f"**Fee:** `{ltc_amount(t['fee'])} LTC`")
+    lines.append("**Outputs:**")
+    for a, v in t["outputs"][:6]:
+        lines.append(f"> `{a}` ← **{ltc_amount(v)} LTC**{with_usd(v, price)}")
+    if len(t["outputs"]) > 6:
+        lines.append(f"> … and {len(t['outputs']) - 6} more")
+    await msg.edit(content="\n".join(lines)[:2000])
+
+
+async def _watch_loop(channel, addr, minutes):
+    end = time.time() + minutes * 60
+    seen, pending = set(), {}
+    errors = 0
+    try:
+        for t in await ltc_txs(addr, 25):
+            seen.add(t["txid"])
+            if t["net"] > 0 and t["confirmations"] == 0:
+                pending[t["txid"]] = t       # was already unconfirmed when we started
+        while time.time() < end:
+            await asyncio.sleep(WATCH_INTERVAL)
+            try:
+                txs = await ltc_txs(addr, 10)
+                errors = 0
+            except ApiError as e:
+                errors += 1
+                if errors == 5:
+                    await out(channel, f"⚠️ Watch: blockchain API keeps failing ({e}), still trying…", delete_after=30)
+                continue
+            price = await ltc_usd_price()
+            for t in reversed(txs):     # oldest first
+                if t["txid"] not in seen:
+                    seen.add(t["txid"])
+                    if t["net"] <= 0:
+                        continue
+                    status = conf_badge(t["confirmations"])
+                    await out(channel, f"## 💸 Payment received!\n"
+                                       f"**{ltc_amount(t['net'], sign=True)} LTC**{with_usd(t['net'], price)} · {status}\n"
+                                       f"-# [{short_id(t['txid'])}](<{EXPLORER_TX.format(t['txid'])}>) → `{addr}`")
+                    if t["confirmations"] == 0:
+                        pending[t["txid"]] = t
+                elif t["txid"] in pending and t["confirmations"] > 0:
+                    p = pending.pop(t["txid"])
+                    await out(channel, f"✅ **Confirmed:** {ltc_amount(p['net'], sign=True)} LTC"
+                                       f"{with_usd(p['net'], price)} · {conf_badge(t['confirmations'])}\n"
+                                       f"-# [{short_id(t['txid'])}](<{EXPLORER_TX.format(t['txid'])}>)")
+        await out(channel, f"👀 Stopped watching `{addr}` ({minutes} min ended).", delete_after=30)
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:   # never die silently
+        print(f"[watch] crashed: {e}")
+        traceback.print_exc()
+        try:
+            await out(channel, f"❌ Watch stopped: {type(e).__name__}: {e}", delete_after=30)
+        except discord.HTTPException:
+            pass
+    finally:
+        if WATCHES.get(channel.id, (None,))[0] is asyncio.current_task():
+            WATCHES.pop(channel.id, None)
+
+
+@bot.command(name="watch")
+async def watch(ctx, *args: str):
+    address, minutes = None, WATCH_DEFAULT_MIN
+    for a in args:
+        if a.isdigit():
+            minutes = int(a)
+        else:
+            address = a
+    if not 1 <= minutes <= WATCH_MAX_MIN:
+        return await temp(ctx, f"❌ Minutes must be 1-{WATCH_MAX_MIN}.")
+    addr, err = resolve_ltc_address(address)
+    if err:
+        return await temp(ctx, err)
+    old = WATCHES.pop(ctx.channel.id, None)
+    if old:
+        old[0].cancel()
+    task = asyncio.create_task(_watch_loop(ctx.channel, addr, minutes))
+    WATCHES[ctx.channel.id] = (task, addr)
+    await out(ctx.channel, f"👀 **Watching for LTC payments** for {minutes} min\n-# `{addr}` · checks every "
+                           f"{WATCH_INTERVAL}s · `{PREFIX}unwatch` to stop")
+
+
+@bot.command(name="unwatch")
+async def unwatch(ctx):
+    old = WATCHES.pop(ctx.channel.id, None)
+    if not old:
+        return await temp(ctx, "Not watching anything in this channel.")
+    old[0].cancel()
+    await temp(ctx, f"🛑 Stopped watching `{old[1]}`.")
+
+
+@bot.command(name="price", aliases=["p"])
+@commands.cooldown(1, 3, commands.BucketType.default)
+async def price(ctx, *coins: str):
+    coins = coins or ("ltc",)
+    ids = [coin_id(c) for c in coins[:6]]
+    data = await prices(ids, ("usd", "eur", "gbp"))
+    lines = []
+    for c, cid in zip(coins, ids):
+        d = data.get(cid)
+        if not d or "usd" not in d:
+            lines.append(f"❓ `{c}` not found (use a symbol like `ltc` or a CoinGecko id)")
+            continue
+        ch = d.get("usd_24h_change")
+        trend = "📈" if (ch or 0) >= 0 else "📉"
+        change = f"  {'🟢 +' if ch >= 0 else '🔴 '}{ch:.2f}% (24h)" if ch is not None else ""
+        def money(sym, v):
+            return f"{sym}{v:,.2f}" if v >= 1 else f"{sym}{v:,.6f}"
+        lines.append(f"### {trend} {COIN_NAMES.get(cid, c.upper())}  **{money('$', d['usd'])}**{change}\n"
+                     f"-# {money('€', d.get('eur', 0))} · {money('£', d.get('gbp', 0))}")
+    await out(ctx.channel, "\n".join(lines)[:2000])
+
+
+@bot.command(name="convert", aliases=["conv"])
+@commands.cooldown(1, 3, commands.BucketType.default)
+async def convert(ctx, amount: str, frm: str, to: str):
+    try:
+        value = float(amount.replace(",", "").lstrip("$€£"))
+    except ValueError:
+        return await temp(ctx, f"❌ Usage: {usage('convert')}")
+    frm, to = frm.lower(), to.lower()
+    cryptos = [coin_id(x) for x in (frm, to) if x not in FIATS]
+    fiats = sorted({x for x in (frm, to) if x in FIATS} | {"usd"})
+    data = await prices(cryptos + ["bitcoin"], fiats)
+
+    def usd_value(sym):        # price of 1 unit of sym in USD
+        if sym == "usd":
+            return 1.0
+        if sym in FIATS:       # fiat -> USD through BTC cross rate
+            return data["bitcoin"]["usd"] / data["bitcoin"][sym]
+        d = data.get(coin_id(sym))
+        if not d or "usd" not in d:
+            raise ApiError(f"unknown coin `{sym}`")
+        return d["usd"]
+
+    result = value * usd_value(frm) / usd_value(to)
+
+    def fmt(v, sym):
+        if sym in FIATS:
+            return f"{FIATS[sym]}{v:,.2f} {sym.upper()}"
+        return f"{v:,.8f}".rstrip("0").rstrip(".") + f" {sym.upper()}"
+    await out(ctx.channel, f"💱 **{fmt(value, frm)}** = **{fmt(result, to)}**\n"
+                           f"-# 1 {frm.upper()} = {fmt(usd_value(frm) / usd_value(to), to)} · live rates")
 
 
 # ============================================================================
 # AFK COMMANDS
 # ============================================================================
-async def _end_afk(channel, auto=False):
+async def _end_afk(channel):
     DATA["afk"] = False
     save_data()
     gone = fmt_duration(time.time() - DATA["afk_since"])
@@ -494,15 +1069,15 @@ async def help_cmd(ctx, command: str = None):
         aliases = f"\n**Aliases:** {', '.join(PREFIX + a for a in cmd.aliases)}" if cmd and cmd.aliases else ""
         return await temp(ctx, f"**{entry[0]} › {PREFIX}{key}**\n**Usage:** `{PREFIX}{entry[1]}`\n{entry[2]}{aliases}", 30)
 
-    lines = [f"📖 **Selfbot Commands** — prefix `{PREFIX}` — `{PREFIX}help <command>` for details"]
+    lines = [f"## ⚡ Selfbot — `{PREFIX}help <command>` for details"]
     for cat in CATEGORY_ORDER:
-        lines.append(f"\n__**{cat}**__")
+        lines.append(f"### {cat}")
         for name, (c, use, desc) in HELP.items():
             if c == cat:
                 lines.append(f"`{PREFIX}{use}` — {desc}")
     if DATA["payments"]:
-        lines.append(f"\n💳 **Your payment commands:** " + ", ".join(f"`{PREFIX}{m}`" for m in DATA["payments"]))
-    lines.append(f"\n-# This message deletes itself in {HELP_DELETE_AFTER}s.")
+        lines.append("### ⭐ Your payment commands\n" + " ".join(f"`{PREFIX}{m}`" for m in DATA["payments"]))
+    lines.append(f"-# Deletes itself in {HELP_DELETE_AFTER}s")
     await out_long(ctx.channel, "\n".join(lines), delete_after=HELP_DELETE_AFTER)
 
 
@@ -560,19 +1135,30 @@ async def editsnipe(ctx):
 async def userinfo(ctx, user: discord.User = None):
     user = user or ctx.author
     member = ctx.guild.get_member(user.id) if ctx.guild else None
+    created = int(user.created_at.timestamp())
+    age_days = (time.time() - created) / 86400
+    warn = " ⚠️ **NEW ACCOUNT**" if age_days < 30 else ""
     lines = [
-        f"👤 **{user}**" + (f" ({user.display_name})" if user.display_name != user.name else ""),
+        f"### 👤 {user}" + (f" ({user.display_name})" if user.display_name != user.name else ""),
         f"**ID:** `{user.id}`",
-        f"**Created:** <t:{int(user.created_at.timestamp())}:D> (<t:{int(user.created_at.timestamp())}:R>)",
-        f"**Bot:** {'yes' if user.bot else 'no'}",
+        f"**Created:** <t:{created}:D> (<t:{created}:R>){warn}",
     ]
+    if user.bot:
+        lines.append("**Bot account**")
     if member and member.joined_at:
-        lines.append(f"**Joined server:** <t:{int(member.joined_at.timestamp())}:D> (<t:{int(member.joined_at.timestamp())}:R>)")
+        joined = int(member.joined_at.timestamp())
+        lines.append(f"**Joined server:** <t:{joined}:D> (<t:{joined}:R>)")
         roles = [r.mention for r in reversed(member.roles) if not r.is_default()]
         if roles:
             lines.append(f"**Roles ({len(roles)}):** " + " ".join(roles[:15]) + (" …" if len(roles) > 15 else ""))
-    lines.append(f"**Avatar:** <{user.display_avatar.url}>")
+    lines.append(f"-# [Avatar](<{user.display_avatar.url}>)")
     await out(ctx.channel, "\n".join(lines), allowed_mentions=discord.AllowedMentions.none(), delete_after=60)
+
+
+@bot.command(name="avatar", aliases=["av", "pfp"])
+async def avatar(ctx, user: discord.User = None):
+    user = user or ctx.author
+    await out(ctx.channel, f"🖼️ **{user}**'s avatar:\n{user.display_avatar.with_size(1024).url}")
 
 
 @bot.command(name="serverinfo", aliases=["si"])
@@ -580,24 +1166,17 @@ async def userinfo(ctx, user: discord.User = None):
 async def serverinfo(ctx):
     g = ctx.guild
     count = g.member_count or g.approximate_member_count or "?"
+    created = int(g.created_at.timestamp())
     lines = [
-        f"🏠 **{g.name}**",
-        f"**ID:** `{g.id}`",
-        f"**Owner ID:** `{g.owner_id}`",
-        f"**Members:** {count}",
-        f"**Channels:** {len(g.channels)} · **Roles:** {len(g.roles)} · **Emojis:** {len(g.emojis)}",
+        f"### 🏠 {g.name}",
+        f"**ID:** `{g.id}` · **Owner ID:** `{g.owner_id}`",
+        f"**Members:** {count} · **Channels:** {len(g.channels)} · **Roles:** {len(g.roles)}",
         f"**Boosts:** {g.premium_subscription_count or 0} (tier {g.premium_tier})",
-        f"**Created:** <t:{int(g.created_at.timestamp())}:D> (<t:{int(g.created_at.timestamp())}:R>)",
+        f"**Created:** <t:{created}:D> (<t:{created}:R>)",
     ]
     if g.icon:
-        lines.append(f"**Icon:** <{g.icon.url}>")
+        lines.append(f"-# [Icon](<{g.icon.url}>)")
     await temp(ctx, "\n".join(lines), 60)
-
-
-@bot.command(name="avatar", aliases=["av", "pfp"])
-async def avatar(ctx, user: discord.User = None):
-    user = user or ctx.author
-    await out(ctx.channel, f"🖼️ **{user}**'s avatar:\n{user.display_avatar.with_size(1024).url}")
 
 
 STATUS_MAP = {
@@ -607,15 +1186,6 @@ STATUS_MAP = {
     "invisible": discord.Status.invisible,
     "offline": discord.Status.invisible,
 }
-
-
-@bot.command(name="status")
-async def status(ctx, new_status: str):
-    st = STATUS_MAP.get(new_status.lower())
-    if st is None:
-        return await temp(ctx, f"❌ Usage: {usage('status')}")
-    await bot.change_presence(status=st, activity=_current_custom_activity())
-    await temp(ctx, f"✅ Status set to **{st.name}**.")
 
 
 def _current_custom_activity():
@@ -628,6 +1198,15 @@ def _current_custom_activity():
 def _current_status():
     st = getattr(bot, "status", None)
     return st if isinstance(st, discord.Status) else discord.Status.online
+
+
+@bot.command(name="status")
+async def status(ctx, new_status: str):
+    st = STATUS_MAP.get(new_status.lower())
+    if st is None:
+        return await temp(ctx, f"❌ Usage: {usage('status')}")
+    await bot.change_presence(status=st, activity=_current_custom_activity())
+    await temp(ctx, f"✅ Status set to **{st.name}**.")
 
 
 @bot.command(name="customstatus", aliases=["cs"])
@@ -673,7 +1252,7 @@ def safe_calc(expr):
                 and not node.keywords and len(node.args) <= 2):
             return _FUNCS[node.func.id](*[ev(a) for a in node.args])
         raise ValueError("unsupported expression")
-    expr = expr.replace("^", "**").replace("x", "*").replace("×", "*").replace("÷", "/")
+    expr = expr.replace("^", "**").replace("x", "*").replace("×", "*").replace("÷", "/").replace(",", "")
     return ev(ast.parse(expr, mode="eval"))
 
 
@@ -687,7 +1266,8 @@ async def calc(ctx, *, expression: str):
         return await temp(ctx, f"❌ Bad expression: {e}")
     if isinstance(result, float) and result.is_integer():
         result = int(result)
-    await out(ctx.channel, f"🧮 `{expression}` = **{result:,}**" if isinstance(result, int) else f"🧮 `{expression}` = **{result:.10g}**")
+    shown = f"{result:,}" if isinstance(result, int) else f"{result:.10g}"
+    await out(ctx.channel, f"🧮 `{expression}` = **{shown}**")
 
 
 @bot.command(name="remind", aliases=["reminder"])
@@ -733,7 +1313,7 @@ async def note(ctx, *, text: str):
 async def notes(ctx):
     if not DATA["notes"]:
         return await temp(ctx, f"No notes. Use {usage('note')}")
-    lines = ["📝 **Your notes**"] + [f"**{i}.** {n['text']} — <t:{n['time']}:R>" for i, n in enumerate(DATA["notes"], 1)]
+    lines = ["### 📝 Your notes"] + [f"**{i}.** {n['text']} — <t:{n['time']}:R>" for i, n in enumerate(DATA["notes"], 1)]
     await out_long(ctx.channel, "\n".join(lines), delete_after=30)
 
 
@@ -747,71 +1327,11 @@ async def delnote(ctx, number: int):
 
 
 # ============================================================================
-# FUN COMMANDS
-# ============================================================================
-@bot.command(name="choose", aliases=["pick"])
-async def choose(ctx, *, options: str):
-    opts = [o.strip() for o in options.split("|") if o.strip()]
-    if len(opts) < 2:
-        return await temp(ctx, f"❌ Give at least 2 options: {usage('choose')}")
-    await out(ctx.channel, f"🤔 I choose: **{random.choice(opts)}**")
-
-
-@bot.command(name="coinflip", aliases=["flip", "cf"])
-async def coinflip(ctx):
-    await out(ctx.channel, f"🪙 **{random.choice(['Heads', 'Tails'])}**!")
-
-
-@bot.command(name="roll", aliases=["dice"])
-async def roll(ctx, dice: str = "1d6"):
-    m = re.fullmatch(r"(\d*)d(\d+)", dice.lower())
-    if not m:
-        return await temp(ctx, f"❌ Usage: {usage('roll')}")
-    n, sides = int(m.group(1) or 1), int(m.group(2))
-    if not (1 <= n <= 50 and 2 <= sides <= 1000):
-        return await temp(ctx, "❌ 1-50 dice, 2-1000 sides.")
-    rolls = [random.randint(1, sides) for _ in range(n)]
-    detail = f" ({', '.join(map(str, rolls))})" if n > 1 else ""
-    await out(ctx.channel, f"🎲 `{n}d{sides}` → **{sum(rolls)}**{detail}")
-
-
-EIGHT_BALL = ["It is certain.", "Without a doubt.", "Yes, definitely.", "Most likely.", "Outlook good.",
-              "Signs point to yes.", "Reply hazy, try again.", "Ask again later.", "Cannot predict now.",
-              "Don't count on it.", "My reply is no.", "Outlook not so good.", "Very doubtful."]
-
-
-@bot.command(name="8ball", aliases=["eightball"])
-async def eightball(ctx, *, question: str):
-    await out(ctx.channel, f"🎱 **{question}**\n> {random.choice(EIGHT_BALL)}")
-
-
-@bot.command(name="mock")
-async def mock(ctx, *, text: str):
-    await out(ctx.channel, "".join(c.upper() if i % 2 else c.lower() for i, c in enumerate(text)))
-
-
-@bot.command(name="reverse")
-async def reverse(ctx, *, text: str):
-    await out(ctx.channel, text[::-1])
-
-
-@bot.command(name="shrug")
-async def shrug(ctx, *, text: str = ""):
-    await out(ctx.channel, f"{text} ¯\\\\_(ツ)\\_/¯".strip())
-
-
-@bot.command(name="lenny")
-async def lenny(ctx):
-    await out(ctx.channel, "( ͡° ͜ʖ ͡°)")
-
-
-# ============================================================================
 # RUN
 # ============================================================================
 if __name__ == "__main__":
     if not TOKEN or TOKEN == "PASTE_YOUR_TOKEN_HERE":
         _fatal("Put your token in TOKEN at the top of selfbot.py")
-    # sanity: every command has help text
     missing = [c.name for c in bot.commands if c.name not in HELP]
     if missing:
         print(f"[!] commands without help text: {missing}")
