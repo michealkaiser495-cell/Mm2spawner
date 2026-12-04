@@ -93,8 +93,8 @@ PREFIX = "."
 DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "selfbot_data.json")
 
 AFK_REPLY_COOLDOWN = 60      # seconds between AFK auto-replies in the same channel
-AUTOAI_USER_COOLDOWN = 20    # min seconds between auto-answers to the SAME person
-AUTOAI_MIN_GAP = 6           # min seconds between any two auto-answers in a channel
+AUTOAI_USER_COOLDOWN = 8     # min seconds between auto-answers to the SAME person
+AUTOAI_MIN_GAP = 3           # min seconds between any two auto-answers in a channel
 AUTOAI_MAX_LEN = 700         # cap an auto-answer's length
 AUTO_UNAFK = True            # typing a normal (non-command) message turns AFK off
 HELP_DELETE_AFTER = 90       # .help output deletes itself after this many seconds
@@ -771,7 +771,8 @@ async def _delete_invoker(ctx):
 @bot.event
 async def on_ready():
     print("=" * 50)
-    print(f" Logged in as {bot.user} ({bot.user.id})")
+    print(f" Logged in as {bot.user} ({bot.user.id})  [pid {os.getpid()}]")
+    print(" If you ever see this banner twice, two copies are running - close one.")
     print(f" Prefix: {PREFIX}   |   type {PREFIX}help in Discord")
     print(f" Saved payments: {', '.join(DATA['payments']) or 'none'}")
     print(f" AFK: {'ON' if DATA['afk'] else 'off'}")
